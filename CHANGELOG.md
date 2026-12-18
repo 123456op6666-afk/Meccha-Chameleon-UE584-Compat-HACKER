@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.3.0-ue5.8.4 - 2026-12-19
+
+- Added visible `NoClip / 穿墙隐藏（F7）` control to the Player tab.
+- Toggles the verified `Actor.bActorEnableCollision` bit at `+0x5D`.
+- Restores the original collision byte when disabled or when the tool exits.
+
 ## v1.2.0-ue5.8.4 - 2026-12-19
 
 - Added a visible `Survivor Guard / 自动闪避（F8）` checkbox to the Player tab.

@@ -17,6 +17,9 @@ CHARACTER_HEALTH_OFFSET = 0x638
 CHARACTER_MAX_HEALTH_OFFSET = 0x640
 DEFAULT_PLAYER_ESP_MAX_DISTANCE_CM = 7500.0
 SURVIVOR_GUARD_VK = 0x77  # F8
+NOCLIP_VK = 0x76  # F7
+ACTOR_ENABLE_COLLISION_OFFSET = 0x5D
+ACTOR_ENABLE_COLLISION_MASK = 0x01
 SURVIVOR_GUARD_TRIGGER_CM = 1000.0
 SURVIVOR_GUARD_JUMP_INTERVAL_S = 0.55
 SURVIVOR_GUARD_JUMP_HOLD_S = 0.08
@@ -220,6 +223,37 @@ def apply(core, ui=None):
                 pass
         restore.clear()
 
+    def noclip_tick(self):
+        pawn, _ = local_survivor(self)
+        if not pawn:
+            return False
+        try:
+            restore = getattr(self, "_compat_noclip_restore", None)
+            if restore is None:
+                restore = {}
+                self._compat_noclip_restore = restore
+            address = pawn + ACTOR_ENABLE_COLLISION_OFFSET
+            flags = _u8(self.pm, address)
+            restore.setdefault(pawn, flags)
+            _write_u8(self.pm, address, flags & ~ACTOR_ENABLE_COLLISION_MASK)
+            return True
+        except Exception:
+            return False
+
+    def noclip_restore(self):
+        restore = getattr(self, "_compat_noclip_restore", {})
+        for pawn, original_flags in list(restore.items()):
+            try:
+                if pawn_class_name(self, pawn):
+                    _write_u8(
+                        self.pm,
+                        pawn + ACTOR_ENABLE_COLLISION_OFFSET,
+                        original_flags,
+                    )
+            except Exception:
+                pass
+        restore.clear()
+
     core.MecchaESP._scan_guobject_array = scan_guobject_array
     core.MecchaESP._verify_globals = verify_globals
     core.MecchaESP._compat_pawn_class_name = pawn_class_name
@@ -227,6 +261,8 @@ def apply(core, ui=None):
     core.MecchaESP._compat_local_survivor = local_survivor
     core.MecchaESP.survivor_guard_tick = survivor_guard_tick
     core.MecchaESP.survivor_guard_restore = survivor_guard_restore
+    core.MecchaESP.noclip_tick = noclip_tick
+    core.MecchaESP.noclip_restore = noclip_restore
     core.MecchaESP.iter_players = iter_players
     core.UObjectArray.iter_objects = iter_objects
     core.OffsetResolver.resolve = resolve
@@ -260,6 +296,8 @@ def apply_ui(core, ui):
             config = kwargs.get("config")
         if config is not None and not hasattr(config, "survivor_guard_enabled"):
             config.survivor_guard_enabled = False
+        if config is not None and not hasattr(config, "noclip_enabled"):
+            config.noclip_enabled = False
         original_menu_init(self, *args, **kwargs)
         player_mod_cb = next(
             (
@@ -283,13 +321,29 @@ def apply_ui(core, ui):
         layout.addWidget(guard_cb)
         layout.addWidget(guard_note)
         self.cb_survivor_guard = guard_cb
+        noclip_cb = ui.QCheckBox("NoClip / 穿墙隐藏（F7）")
+        noclip_cb.setChecked(bool(getattr(self.config, "noclip_enabled", False)))
+        noclip_cb.setToolTip("关闭本地幸存者 Actor 碰撞；开启后手动走入障碍物，F7 关闭并恢复碰撞。")
+        noclip_cb.toggled.connect(
+            lambda checked: setattr(self.config, "noclip_enabled", bool(checked))
+        )
+        noclip_note = ui.QLabel("开启后手动走进障碍物；退出障碍物后再关闭，避免卡住。")
+        noclip_note.setWordWrap(True)
+        noclip_note.setStyleSheet("color: #9aa4b8; font-size: 10px;")
+        layout.addWidget(noclip_cb)
+        layout.addWidget(noclip_note)
+        self.cb_noclip = noclip_cb
 
     def overlay_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
         if not hasattr(self.config, "survivor_guard_enabled"):
             self.config.survivor_guard_enabled = False
+        if not hasattr(self.config, "noclip_enabled"):
+            self.config.noclip_enabled = False
         self._survivor_guard_enabled = bool(self.config.survivor_guard_enabled)
         self._survivor_guard_key_down = False
+        self._noclip_enabled = bool(self.config.noclip_enabled)
+        self._noclip_key_down = False
         self._guard_held_keys = set()
         self._guard_next_jump = 0.0
         self._guard_space_release_at = 0.0
@@ -297,6 +351,7 @@ def apply_ui(core, ui):
         if app is not None:
             app.aboutToQuit.connect(lambda: release_guard_keys(self))
             app.aboutToQuit.connect(self.esp.survivor_guard_restore)
+            app.aboutToQuit.connect(self.esp.noclip_restore)
 
     def build_snapshot(self):
         snap = original_build_snapshot(self)
@@ -370,6 +425,14 @@ def apply_ui(core, ui):
                 checkbox.setChecked(enabled)
                 checkbox.blockSignals(False)
 
+    def sync_noclip_checkbox(self, enabled):
+        for widget in ui.QApplication.topLevelWidgets():
+            checkbox = getattr(widget, "cb_noclip", None)
+            if checkbox is not None and checkbox.isChecked() != enabled:
+                checkbox.blockSignals(True)
+                checkbox.setChecked(enabled)
+                checkbox.blockSignals(False)
+
     def auto_evade_tick(self):
         now = time.monotonic()
         if 0x20 in self._guard_held_keys and now >= self._guard_space_release_at:
@@ -420,6 +483,15 @@ def apply_ui(core, ui):
                 getattr(self.config, "survivor_guard_enabled", False)
             )
         self._survivor_guard_key_down = down
+        noclip_down = bool(
+            ctypes.windll.user32.GetAsyncKeyState(NOCLIP_VK) & 0x8000
+        )
+        noclip_previous = getattr(self, "_noclip_key_down", False)
+        if noclip_down and not noclip_previous:
+            self.config.noclip_enabled = not bool(
+                getattr(self.config, "noclip_enabled", False)
+            )
+        self._noclip_key_down = noclip_down
         enabled = bool(getattr(self.config, "survivor_guard_enabled", False))
         if enabled != self._survivor_guard_enabled:
             self._survivor_guard_enabled = enabled
@@ -429,6 +501,15 @@ def apply_ui(core, ui):
             sync_menu_checkbox(self, enabled)
             notify(self, "Survivor Guard 自动闪避：开启" if enabled else "Survivor Guard：关闭")
         auto_evade_tick(self)
+        noclip_enabled = bool(getattr(self.config, "noclip_enabled", False))
+        if noclip_enabled != self._noclip_enabled:
+            self._noclip_enabled = noclip_enabled
+            if not noclip_enabled:
+                self.esp.noclip_restore()
+            sync_noclip_checkbox(self, noclip_enabled)
+            notify(self, "NoClip 穿墙：开启" if noclip_enabled else "NoClip 穿墙：关闭")
+        if self._noclip_enabled:
+            self.esp.noclip_tick()
 
     ui.Menu.__init__ = menu_init
     ui.Overlay.__init__ = overlay_init

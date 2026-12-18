@@ -1,4 +1,4 @@
-# Meccha Chameleon UE 5.8.4 Compat v1.2.0
+# Meccha Chameleon UE 5.8.4 Compat v1.3.0
 
 面向 **Windows 10/11 x64** 的 MECCHA CHAMELEON 工具兼容层，适配游戏更新后的 Unreal Engine 5.8.4 对象系统。
 
@@ -20,10 +20,11 @@
 3. 双击 `Meccha Chameleon Tools (UE5.8.4 Fixed).exe`。
 4. 正常情况下会出现工具菜单和透明 Overlay。
 
-## v1.2.0 操作
+## v1.3.0 操作
 
 - 玩家页新增 **Survivor Guard / 自动闪避（F8）** 复选框。
 - `F8`：切换自动闪避。猎人进入 10 米范围时，工具按远离方向自动执行 WASD 并周期跳跃，不会传送角色。
+- 玩家页新增 **NoClip / 穿墙隐藏（F7）**。开启后手动走入障碍物；离开障碍物后按 F7 恢复碰撞。
 - `Insert` / `F1`：显示或隐藏工具菜单。
 - `End`：退出工具。
 - 玩家 ESP 默认只显示相机周围 **75 米**；远距离、已死亡、观战 Pawn 和失配的 Pawn/PlayerState 会被过滤。
@@ -36,6 +37,8 @@ $env:MECCHA_PLAYER_ESP_MAX_DISTANCE_CM = '5000' # 50 米
 ```
 
 Survivor Guard 是自动逃生输入，不是锁血或服务器无敌；关闭后会立即释放工具按下的移动键。
+
+NoClip 修改本地幸存者的 `Actor.bActorEnableCollision @ +0x5D`（掩码 `0x01`）。游戏服务器可能进行位置纠正；请先在障碍物外关闭再退出工具。
 
 不要只复制 EXE；`fixed_runtime`、`py312`、`tool.exe_extracted` 必须与 EXE 保持同级。
 
@@ -65,7 +68,7 @@ RUNTIME_ROOT/
 执行：
 
 ```powershell
-./scripts/build-release.ps1 -RuntimeRoot 'D:\mc_tool' -Version '1.2.0'
+./scripts/build-release.ps1 -RuntimeRoot 'D:\mc_tool' -Version '1.3.0'
 ```
 
 输出位于 `dist/`。构建脚本使用 Windows 自带的 .NET Framework 4.8 x64 编译器生成小型 `winexe` 启动器。
