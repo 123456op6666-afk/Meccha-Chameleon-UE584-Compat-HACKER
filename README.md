@@ -1,4 +1,4 @@
-# Meccha Chameleon UE 5.8.4 Compat v1.3.0
+# Meccha Chameleon UE 5.8.4 Compat v1.3.2
 
 面向 **Windows 10/11 x64** 的 MECCHA CHAMELEON 工具兼容层，适配游戏更新后的 Unreal Engine 5.8.4 对象系统。
 
@@ -15,12 +15,12 @@
 
 ## 使用 Release 包
 
-1. 下载 `Meccha-Chameleon-UE584-Compat-v1.0.0-win-x64.zip` 并完整解压。
+1. 下载 `Meccha-Chameleon-UE584-Compat-v1.3.2-win-x64.zip` 并完整解压。
 2. 从 Steam 启动 **MECCHA CHAMELEON**，等待进入主菜单。
 3. 双击 `Meccha Chameleon Tools (UE5.8.4 Fixed).exe`。
 4. 正常情况下会出现工具菜单和透明 Overlay。
 
-## v1.3.0 操作
+## v1.3.2 操作
 
 - 玩家页新增 **Survivor Guard / 自动闪避（F8）** 复选框。
 - `F8`：切换自动闪避。猎人进入 10 米范围时，工具按远离方向自动执行 WASD 并周期跳跃，不会传送角色。

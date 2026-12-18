@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.3.2-ue5.8.4 - 2026-12-19
+
+- NoClip now locks the activation height instead of falling through the floor.
+- Disabling NoClip always restores collision on the currently controlled Pawn, including after Pawn replacement.
+- Player-menu checkbox remains the primary control; F7 is optional.
+
+## v1.3.1-ue5.8.4 - 2026-12-19
+
+- Fixed Player-tab control injection when the built-in UI is translated to Chinese (`玩家修改开启`).
+- Restored visible `NoClip / 穿墙隐藏（F7）` and `Survivor Guard / 自动闪避（F8）` controls.
+
 ## v1.3.0-ue5.8.4 - 2026-12-19
 
 - Added visible `NoClip / 穿墙隐藏（F7）` control to the Player tab.

@@ -192,6 +192,20 @@ def apply(core, ui=None):
         except Exception:
             return 0, 0
 
+    def local_controlled_pawn(self):
+        try:
+            world = self._get_world()
+            pc = self._get_local_controller(world) if world else 0
+            pawn = core.rp(
+                self.pm, pc + self.offsets["APlayerController::AcknowledgedPawn"]
+            ) if pc else 0
+            class_name = pawn_class_name(self, pawn).lower()
+            if not pawn or "firstpersoncharacter" not in class_name:
+                return 0
+            return pawn
+        except Exception:
+            return 0
+
     def survivor_guard_tick(self):
         """Keep the local survivor damage-disabled without moving the pawn."""
         pawn, _ = local_survivor(self)
@@ -224,7 +238,7 @@ def apply(core, ui=None):
         restore.clear()
 
     def noclip_tick(self):
-        pawn, _ = local_survivor(self)
+        pawn = local_controlled_pawn(self)
         if not pawn:
             return False
         try:
@@ -232,26 +246,59 @@ def apply(core, ui=None):
             if restore is None:
                 restore = {}
                 self._compat_noclip_restore = restore
+            for old_pawn in tuple(restore):
+                if old_pawn != pawn:
+                    state = restore.pop(old_pawn)
+                    try:
+                        _write_u8(
+                            self.pm,
+                            old_pawn + ACTOR_ENABLE_COLLISION_OFFSET,
+                            int(state["collision"]) | ACTOR_ENABLE_COLLISION_MASK,
+                        )
+                    except Exception:
+                        pass
             address = pawn + ACTOR_ENABLE_COLLISION_OFFSET
             flags = _u8(self.pm, address)
-            restore.setdefault(pawn, flags)
+            root = _u64(self.pm, pawn + self.offsets["AActor::RootComponent"])
+            location_offset = self.offsets["USceneComponent::RelativeLocation"]
+            z_address = root + location_offset + 16 if root else 0
+            current_z = _f64(self.pm, z_address) if z_address else 0.0
+            state = restore.get(pawn)
+            if state is None:
+                if not math.isfinite(current_z):
+                    return False
+                state = {"collision": flags | ACTOR_ENABLE_COLLISION_MASK, "z": current_z}
+                restore[pawn] = state
             _write_u8(self.pm, address, flags & ~ACTOR_ENABLE_COLLISION_MASK)
+            if z_address and math.isfinite(float(state["z"])):
+                _write_f64(self.pm, z_address, float(state["z"]))
             return True
         except Exception:
             return False
 
     def noclip_restore(self):
         restore = getattr(self, "_compat_noclip_restore", {})
-        for pawn, original_flags in list(restore.items()):
+        for pawn, state in list(restore.items()):
             try:
                 if pawn_class_name(self, pawn):
                     _write_u8(
                         self.pm,
                         pawn + ACTOR_ENABLE_COLLISION_OFFSET,
-                        original_flags,
+                        int(state["collision"]) | ACTOR_ENABLE_COLLISION_MASK,
                     )
             except Exception:
                 pass
+        try:
+            pawn = local_controlled_pawn(self)
+            if pawn:
+                address = pawn + ACTOR_ENABLE_COLLISION_OFFSET
+                _write_u8(
+                    self.pm,
+                    address,
+                    _u8(self.pm, address) | ACTOR_ENABLE_COLLISION_MASK,
+                )
+        except Exception:
+            pass
         restore.clear()
 
     core.MecchaESP._scan_guobject_array = scan_guobject_array
@@ -259,6 +306,7 @@ def apply(core, ui=None):
     core.MecchaESP._compat_pawn_class_name = pawn_class_name
     core.MecchaESP._compat_is_live_combat_pawn = is_live_combat_pawn
     core.MecchaESP._compat_local_survivor = local_survivor
+    core.MecchaESP._compat_local_pawn = local_controlled_pawn
     core.MecchaESP.survivor_guard_tick = survivor_guard_tick
     core.MecchaESP.survivor_guard_restore = survivor_guard_restore
     core.MecchaESP.noclip_tick = noclip_tick
@@ -299,11 +347,17 @@ def apply_ui(core, ui):
         if config is not None and not hasattr(config, "noclip_enabled"):
             config.noclip_enabled = False
         original_menu_init(self, *args, **kwargs)
+        def is_player_mod_checkbox(child):
+            text = (child.text() or "").strip().casefold()
+            compact = "".join(text.split())
+            return (
+                compact == "playermodenabled"
+                or "playermod" in compact
+                or "玩家修改" in text
+            )
+
         player_mod_cb = next(
-            (
-                child for child in self.findChildren(ui.QCheckBox)
-                if child.text() == "Player Mod Enabled"
-            ),
+            (child for child in self.findChildren(ui.QCheckBox) if is_player_mod_checkbox(child)),
             None,
         )
         if player_mod_cb is None or player_mod_cb.parentWidget().layout() is None:
@@ -321,18 +375,19 @@ def apply_ui(core, ui):
         layout.addWidget(guard_cb)
         layout.addWidget(guard_note)
         self.cb_survivor_guard = guard_cb
-        noclip_cb = ui.QCheckBox("NoClip / 穿墙隐藏（F7）")
+        noclip_cb = ui.QCheckBox("NoClip / 穿墙隐藏·锁定高度（F7）")
         noclip_cb.setChecked(bool(getattr(self.config, "noclip_enabled", False)))
-        noclip_cb.setToolTip("关闭本地幸存者 Actor 碰撞；开启后手动走入障碍物，F7 关闭并恢复碰撞。")
+        noclip_cb.setToolTip("关闭本地角色碰撞并锁定启用瞬间高度；F7 关闭时强制恢复当前 Pawn 碰撞。")
         noclip_cb.toggled.connect(
             lambda checked: setattr(self.config, "noclip_enabled", bool(checked))
         )
-        noclip_note = ui.QLabel("开启后手动走进障碍物；退出障碍物后再关闭，避免卡住。")
+        noclip_note = ui.QLabel("开启后保持当前高度穿过障碍物；退出障碍物后再关闭。")
         noclip_note.setWordWrap(True)
         noclip_note.setStyleSheet("color: #9aa4b8; font-size: 10px;")
         layout.addWidget(noclip_cb)
         layout.addWidget(noclip_note)
         self.cb_noclip = noclip_cb
+        self._ue584_player_controls_injected = True
 
     def overlay_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
