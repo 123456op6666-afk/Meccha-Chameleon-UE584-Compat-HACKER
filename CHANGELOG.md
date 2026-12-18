@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.0-ue5.8.4 - 2026-12-19
+
+- Added a visible `Survivor Guard / 自动闪避（F8）` checkbox to the Player tab.
+- Replaced ineffective client-only health locking with server-visible movement input.
+- Automatically moves away and jumps when a hunter is within 10 metres.
+- Removed the Windows notification beep and synchronized F8 with the menu checkbox.
+
 ## v1.1.0-ue5.8.4 - 2026-12-19
 
 - Filtered spectator pawns, dead characters, stale Pawn/PlayerState pairs and zero-health actors.

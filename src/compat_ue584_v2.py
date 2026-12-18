@@ -4,6 +4,7 @@ import ctypes
 import math
 import os
 import struct
+import time
 
 GUOBJECTS_RVA = 0xB0058C0
 FUOBJECT_ITEM_SIZE = 24
@@ -16,6 +17,9 @@ CHARACTER_HEALTH_OFFSET = 0x638
 CHARACTER_MAX_HEALTH_OFFSET = 0x640
 DEFAULT_PLAYER_ESP_MAX_DISTANCE_CM = 7500.0
 SURVIVOR_GUARD_VK = 0x77  # F8
+SURVIVOR_GUARD_TRIGGER_CM = 1000.0
+SURVIVOR_GUARD_JUMP_INTERVAL_S = 0.55
+SURVIVOR_GUARD_JUMP_HOLD_S = 0.08
 
 _SPECTATOR_TOKENS = ("spectate", "spectator", "observer", "freecam", "defaultpawn")
 
@@ -233,7 +237,7 @@ def apply(core, ui=None):
 
 
 def apply_ui(core, ui):
-    """Patch overlay culling, foreground visibility and the F8 guard hotkey."""
+    """Patch overlay culling, focus handling and visible auto-evade controls."""
 
     if getattr(ui.Overlay, "_ue584_compat_v2_applied", False):
         return
@@ -243,17 +247,55 @@ def apply_ui(core, ui):
             DEFAULT_PLAYER_ESP_MAX_DISTANCE_CM,
         )
     )
+    original_menu_init = ui.Menu.__init__
     original_init = ui.Overlay.__init__
     original_build_snapshot = ui.Overlay._build_snapshot
     original_adapt_rate = ui.Overlay._adapt_rate
     original_poll_keys = ui.Overlay._poll_keys
 
+    def menu_init(self, *args, **kwargs):
+        if len(args) >= 1:
+            config = args[0]
+        else:
+            config = kwargs.get("config")
+        if config is not None and not hasattr(config, "survivor_guard_enabled"):
+            config.survivor_guard_enabled = False
+        original_menu_init(self, *args, **kwargs)
+        player_mod_cb = next(
+            (
+                child for child in self.findChildren(ui.QCheckBox)
+                if child.text() == "Player Mod Enabled"
+            ),
+            None,
+        )
+        if player_mod_cb is None or player_mod_cb.parentWidget().layout() is None:
+            return
+        layout = player_mod_cb.parentWidget().layout()
+        guard_cb = ui.QCheckBox("Survivor Guard / 自动闪避（F8）")
+        guard_cb.setChecked(bool(getattr(self.config, "survivor_guard_enabled", False)))
+        guard_cb.setToolTip("猎人进入 10 米范围时，自动按远离方向移动并周期跳跃；不是锁血或无敌。")
+        guard_cb.toggled.connect(
+            lambda checked: setattr(self.config, "survivor_guard_enabled", bool(checked))
+        )
+        guard_note = ui.QLabel("猎人靠近 10 米时自动执行 WASD + 跳跃；不会传送。")
+        guard_note.setWordWrap(True)
+        guard_note.setStyleSheet("color: #9aa4b8; font-size: 10px;")
+        layout.addWidget(guard_cb)
+        layout.addWidget(guard_note)
+        self.cb_survivor_guard = guard_cb
+
     def overlay_init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        self._survivor_guard_enabled = False
+        if not hasattr(self.config, "survivor_guard_enabled"):
+            self.config.survivor_guard_enabled = False
+        self._survivor_guard_enabled = bool(self.config.survivor_guard_enabled)
         self._survivor_guard_key_down = False
+        self._guard_held_keys = set()
+        self._guard_next_jump = 0.0
+        self._guard_space_release_at = 0.0
         app = ui.QApplication.instance()
         if app is not None:
+            app.aboutToQuit.connect(lambda: release_guard_keys(self))
             app.aboutToQuit.connect(self.esp.survivor_guard_restore)
 
     def build_snapshot(self):
@@ -292,7 +334,80 @@ def apply_ui(core, ui):
     def notify(self, message):
         self._camo_notification = message
         self._camo_notification_tick = ctypes.windll.kernel32.GetTickCount()
-        ctypes.windll.user32.MessageBeep(0xFFFFFFFF)
+
+    def set_key(self, vk, down):
+        held = self._guard_held_keys
+        if down and vk not in held:
+            ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+            held.add(vk)
+        elif not down and vk in held:
+            ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
+            held.discard(vk)
+
+    def release_guard_keys(self):
+        for vk in tuple(getattr(self, "_guard_held_keys", ())):
+            ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
+        self._guard_held_keys = set()
+
+    def select_evade_key(local_pos, hunter_pos, camera_yaw):
+        away_x = float(local_pos[0]) - float(hunter_pos[0])
+        away_y = float(local_pos[1]) - float(hunter_pos[1])
+        desired = math.degrees(math.atan2(away_y, away_x))
+        relative = (desired - float(camera_yaw) + 180.0) % 360.0 - 180.0
+        if -45.0 <= relative < 45.0:
+            return 0x57  # W
+        if 45.0 <= relative < 135.0:
+            return 0x44  # D
+        if -135.0 <= relative < -45.0:
+            return 0x41  # A
+        return 0x53  # S
+
+    def sync_menu_checkbox(self, enabled):
+        for widget in ui.QApplication.topLevelWidgets():
+            checkbox = getattr(widget, "cb_survivor_guard", None)
+            if checkbox is not None and checkbox.isChecked() != enabled:
+                checkbox.blockSignals(True)
+                checkbox.setChecked(enabled)
+                checkbox.blockSignals(False)
+
+    def auto_evade_tick(self):
+        now = time.monotonic()
+        if 0x20 in self._guard_held_keys and now >= self._guard_space_release_at:
+            set_key(self, 0x20, False)
+        if not self._survivor_guard_enabled or not getattr(self, "_game_focused", False):
+            release_guard_keys(self)
+            return False
+        with self._snapshot_lock:
+            snap = self._snapshot
+        players = list((snap or {}).get("players") or [])
+        local = next((p for p in players if p.get("is_local") and p.get("is_survivor")), None)
+        hunters = [p for p in players if p.get("is_hunter") and p.get("pos")]
+        if local is None:
+            pawn, ps = self.esp._compat_local_survivor()
+            pos = self.esp.get_actor_root_pos(pawn) if pawn else None
+            if pos:
+                local = {"pos": pos, "actor": pawn, "player_state": ps}
+        if local is None or not local.get("pos") or not hunters:
+            release_guard_keys(self)
+            return False
+        nearest = min(hunters, key=lambda p: _distance(local["pos"], p["pos"]))
+        threat_distance = _distance(local["pos"], nearest["pos"])
+        if threat_distance > SURVIVOR_GUARD_TRIGGER_CM:
+            release_guard_keys(self)
+            return False
+        camera = (snap or {}).get("cam") or {}
+        rotation = camera.get("rot") or (0.0, 0.0, 0.0)
+        move_vk = select_evade_key(local["pos"], nearest["pos"], rotation[1])
+        for vk in (0x57, 0x41, 0x53, 0x44):
+            set_key(self, vk, vk == move_vk)
+        if now >= self._guard_next_jump:
+            set_key(self, 0x20, True)
+            self._guard_space_release_at = now + SURVIVOR_GUARD_JUMP_HOLD_S
+            self._guard_next_jump = now + SURVIVOR_GUARD_JUMP_INTERVAL_S
+        if now - getattr(self, "_guard_last_notice", 0.0) >= 1.0:
+            notify(self, f"自动闪避：猎人距离 {threat_distance / 100.0:.1f} 米")
+            self._guard_last_notice = now
+        return True
 
     def poll_keys(self):
         original_poll_keys(self)
@@ -301,23 +416,21 @@ def apply_ui(core, ui):
         )
         previous = getattr(self, "_survivor_guard_key_down", False)
         if down and not previous:
-            self._survivor_guard_enabled = not getattr(
-                self, "_survivor_guard_enabled", False
+            self.config.survivor_guard_enabled = not bool(
+                getattr(self.config, "survivor_guard_enabled", False)
             )
-            if self._survivor_guard_enabled:
-                applied = self.esp.survivor_guard_tick()
-                notify(
-                    self,
-                    "Survivor Guard: ON" if applied
-                    else "Survivor Guard: ON (waiting for survivor)",
-                )
-            else:
-                self.esp.survivor_guard_restore()
-                notify(self, "Survivor Guard: OFF")
         self._survivor_guard_key_down = down
-        if getattr(self, "_survivor_guard_enabled", False):
-            self.esp.survivor_guard_tick()
+        enabled = bool(getattr(self.config, "survivor_guard_enabled", False))
+        if enabled != self._survivor_guard_enabled:
+            self._survivor_guard_enabled = enabled
+            self.esp.survivor_guard_restore()
+            if not enabled:
+                release_guard_keys(self)
+            sync_menu_checkbox(self, enabled)
+            notify(self, "Survivor Guard 自动闪避：开启" if enabled else "Survivor Guard：关闭")
+        auto_evade_tick(self)
 
+    ui.Menu.__init__ = menu_init
     ui.Overlay.__init__ = overlay_init
     ui.Overlay._build_snapshot = build_snapshot
     ui.Overlay._adapt_rate = adapt_rate
