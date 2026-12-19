@@ -15,7 +15,10 @@ CAN_BE_DAMAGED_MASK = 0x04
 CHARACTER_DEAD_OFFSET = 0x5AA
 CHARACTER_HEALTH_OFFSET = 0x638
 CHARACTER_MAX_HEALTH_OFFSET = 0x640
-DEFAULT_PLAYER_ESP_MAX_DISTANCE_CM = 7500.0
+# PlayerArray already contains a small, authoritative player set.  Do not
+# distance-cull it: spectator/mid-join cameras can spawn 200m+ from the match.
+# A positive MECCHA_PLAYER_ESP_MAX_DISTANCE_CM can still opt into a limit.
+DEFAULT_PLAYER_ESP_MAX_DISTANCE_CM = 0.0
 SURVIVOR_GUARD_VK = 0x77  # F8
 NOCLIP_VK = 0x76  # F7
 ACTOR_ENABLE_COLLISION_OFFSET = 0x5D
@@ -463,6 +466,7 @@ def apply_ui(core, ui):
             pos = pdata.get("pos")
             if (
                 not pdata.get("is_local")
+                and max_distance > 0.0
                 and cam_loc and pos
                 and _distance(pos, cam_loc) > max_distance
             ):
