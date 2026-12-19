@@ -20,6 +20,11 @@ SURVIVOR_GUARD_VK = 0x77  # F8
 NOCLIP_VK = 0x76  # F7
 ACTOR_ENABLE_COLLISION_OFFSET = 0x5D
 ACTOR_ENABLE_COLLISION_MASK = 0x01
+CHARACTER_MOVEMENT_OFFSET = 0x330
+MOVEMENT_VELOCITY_OFFSET = 0xD8
+MOVEMENT_GRAVITY_SCALE_OFFSET = 0x1A8
+MOVEMENT_MODE_OFFSET = 0x241
+MOVE_FLYING = 5
 SURVIVOR_GUARD_TRIGGER_CM = 1000.0
 SURVIVOR_GUARD_JUMP_INTERVAL_S = 0.55
 SURVIVOR_GUARD_JUMP_HOLD_S = 0.08
@@ -43,12 +48,20 @@ def _f64(pm, address):
     return struct.unpack("<d", pm.read_bytes(address, 8))[0]
 
 
+def _f32(pm, address):
+    return struct.unpack("<f", pm.read_bytes(address, 4))[0]
+
+
 def _write_u8(pm, address, value):
     pm.write_bytes(address, bytes((value & 0xFF,)), 1)
 
 
 def _write_f64(pm, address, value):
     pm.write_bytes(address, struct.pack("<d", float(value)), 8)
+
+
+def _write_f32(pm, address, value):
+    pm.write_bytes(address, struct.pack("<f", float(value)), 4)
 
 
 def _base_module(core, pm):
@@ -255,11 +268,16 @@ def apply(core, ui=None):
                             old_pawn + ACTOR_ENABLE_COLLISION_OFFSET,
                             int(state["collision"]) | ACTOR_ENABLE_COLLISION_MASK,
                         )
+                        old_movement = int(state.get("movement") or 0)
+                        if old_movement:
+                            _write_u8(self.pm, old_movement + MOVEMENT_MODE_OFFSET, int(state.get("mode", 1)))
+                            _write_f32(self.pm, old_movement + MOVEMENT_GRAVITY_SCALE_OFFSET, float(state.get("gravity", 1.0)))
                     except Exception:
                         pass
             address = pawn + ACTOR_ENABLE_COLLISION_OFFSET
             flags = _u8(self.pm, address)
             root = _u64(self.pm, pawn + self.offsets["AActor::RootComponent"])
+            movement = _u64(self.pm, pawn + CHARACTER_MOVEMENT_OFFSET)
             location_offset = self.offsets["USceneComponent::RelativeLocation"]
             z_address = root + location_offset + 16 if root else 0
             current_z = _f64(self.pm, z_address) if z_address else 0.0
@@ -267,8 +285,23 @@ def apply(core, ui=None):
             if state is None:
                 if not math.isfinite(current_z):
                     return False
-                state = {"collision": flags | ACTOR_ENABLE_COLLISION_MASK, "z": current_z}
+                gravity = _f32(self.pm, movement + MOVEMENT_GRAVITY_SCALE_OFFSET) if movement else 1.0
+                mode = _u8(self.pm, movement + MOVEMENT_MODE_OFFSET) if movement else 0
+                state = {
+                    "collision": flags | ACTOR_ENABLE_COLLISION_MASK,
+                    "z": current_z,
+                    "movement": movement,
+                    "gravity": gravity if math.isfinite(gravity) else 1.0,
+                    "mode": mode,
+                }
                 restore[pawn] = state
+            # Stop gravity before removing collision.  Otherwise CharacterMovement
+            # starts falling through the floor between two overlay ticks.
+            movement = int(state.get("movement") or movement or 0)
+            if movement:
+                _write_f32(self.pm, movement + MOVEMENT_GRAVITY_SCALE_OFFSET, 0.0)
+                _write_u8(self.pm, movement + MOVEMENT_MODE_OFFSET, MOVE_FLYING)
+                _write_f64(self.pm, movement + MOVEMENT_VELOCITY_OFFSET + 16, 0.0)
             _write_u8(self.pm, address, flags & ~ACTOR_ENABLE_COLLISION_MASK)
             if z_address and math.isfinite(float(state["z"])):
                 _write_f64(self.pm, z_address, float(state["z"]))
@@ -281,11 +314,17 @@ def apply(core, ui=None):
         for pawn, state in list(restore.items()):
             try:
                 if pawn_class_name(self, pawn):
+                    # Restore collision first so gravity cannot pull the pawn
+                    # through the terrain during the transition back to walking.
                     _write_u8(
                         self.pm,
                         pawn + ACTOR_ENABLE_COLLISION_OFFSET,
                         int(state["collision"]) | ACTOR_ENABLE_COLLISION_MASK,
                     )
+                    movement = int(state.get("movement") or 0)
+                    if movement:
+                        _write_u8(self.pm, movement + MOVEMENT_MODE_OFFSET, int(state.get("mode", 1)))
+                        _write_f32(self.pm, movement + MOVEMENT_GRAVITY_SCALE_OFFSET, float(state.get("gravity", 1.0)))
             except Exception:
                 pass
         try:
@@ -375,9 +414,9 @@ def apply_ui(core, ui):
         layout.addWidget(guard_cb)
         layout.addWidget(guard_note)
         self.cb_survivor_guard = guard_cb
-        noclip_cb = ui.QCheckBox("NoClip / 穿墙隐藏·锁定高度（F7）")
+        noclip_cb = ui.QCheckBox("NoClip / 穿墙·防下坠（F7）")
         noclip_cb.setChecked(bool(getattr(self.config, "noclip_enabled", False)))
-        noclip_cb.setToolTip("关闭本地角色碰撞并锁定启用瞬间高度；F7 关闭时强制恢复当前 Pawn 碰撞。")
+        noclip_cb.setToolTip("关闭本地角色碰撞，暂停重力并锁定启用瞬间高度；F7 关闭时先恢复碰撞再恢复重力。")
         noclip_cb.toggled.connect(
             lambda checked: setattr(self.config, "noclip_enabled", bool(checked))
         )
