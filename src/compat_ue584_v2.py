@@ -204,14 +204,28 @@ def apply(core, ui=None):
         return pawn
 
     def iter_players(self, include_local=True, team_filter=False, enemy_only=False):
+        body_cache = getattr(self, "_compat_player_body_cache", None)
+        if body_cache is None:
+            body_cache = {}
+            self._compat_player_body_cache = body_cache
         for pdata in original_iter_players(
             self,
             include_local=include_local,
             team_filter=team_filter,
             enemy_only=enemy_only,
         ):
-            pawn = resolve_combat_pawn(self, int(pdata.get("actor") or 0))
+            raw_pawn = int(pdata.get("actor") or 0)
             player_state = int(pdata.get("player_state") or 0)
+            pawn = resolve_combat_pawn(self, raw_pawn)
+            if is_live_combat_pawn(self, pawn, player_state):
+                if player_state:
+                    body_cache[player_state] = pawn
+            else:
+                cached = int(body_cache.get(player_state, 0)) if player_state else 0
+                if is_live_combat_pawn(self, cached, player_state):
+                    pawn = cached
+                elif player_state:
+                    body_cache.pop(player_state, None)
             if not is_live_combat_pawn(self, pawn, player_state):
                 continue
             pdata["actor"] = pawn
