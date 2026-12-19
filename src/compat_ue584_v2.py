@@ -17,6 +17,10 @@ CHARACTER_DEAD_OFFSET = 0x5AA
 CHARACTER_HEALTH_OFFSET = 0x638
 CHARACTER_MAX_HEALTH_OFFSET = 0x640
 CHARACTER_IS_HUNTER_OFFSET = 0xC3A
+CHARACTER_WHISTLE_AUDIO_OFFSET = 0xB40
+WHISTLE_AUDIO_ACTIVE_OFFSET = 0x9A
+WHISTLE_AUDIO_ACTIVE_MASK = 0x10
+WHISTLE_EVENT_TTL_S = 8.0
 # PlayerArray already contains a small, authoritative player set.  Do not
 # distance-cull it: spectator/mid-join cameras can spawn 200m+ from the match.
 # A positive MECCHA_PLAYER_ESP_MAX_DISTANCE_CM can still opt into a limit.
@@ -477,6 +481,31 @@ def apply_ui(core, ui):
     original_build_snapshot = ui.Overlay._build_snapshot
     original_adapt_rate = ui.Overlay._adapt_rate
     original_poll_keys = ui.Overlay._poll_keys
+    original_w2s = ui.w2s
+
+    class WhistlePosition(tuple):
+        pass
+
+    def whistle_w2s(world_pos, camera, screen_w, screen_h):
+        projected = original_w2s(world_pos, camera, screen_w, screen_h)
+        if projected is not None or not isinstance(world_pos, WhistlePosition):
+            return projected
+        try:
+            cam_loc = camera["loc"]
+            forward, right, up = ui.rotation_to_axes(camera["rot"])
+            delta = tuple(float(world_pos[i]) - float(cam_loc[i]) for i in range(3))
+            view_x = sum(delta[i] * forward[i] for i in range(3))
+            view_y = sum(delta[i] * right[i] for i in range(3))
+            view_z = sum(delta[i] * up[i] for i in range(3))
+            depth = max(abs(view_x), 1.0)
+            tan_hfov = math.tan(math.radians(float(camera["fov"])) / 2.0)
+            aspect = float(screen_w) / max(float(screen_h), 1.0)
+            return (
+                (1.0 - view_y / (depth * tan_hfov)) * float(screen_w) / 2.0,
+                (1.0 + view_z / (depth * tan_hfov / aspect)) * float(screen_h) / 2.0,
+            )
+        except Exception:
+            return None
 
     def menu_init(self, *args, **kwargs):
         if len(args) >= 1:
@@ -487,6 +516,8 @@ def apply_ui(core, ui):
             config.survivor_guard_enabled = False
         if config is not None and not hasattr(config, "noclip_enabled"):
             config.noclip_enabled = False
+        if config is not None and not hasattr(config, "whistle_tracker_enabled"):
+            config.whistle_tracker_enabled = True
         original_menu_init(self, *args, **kwargs)
         def is_player_mod_checkbox(child):
             text = (child.text() or "").strip().casefold()
@@ -528,6 +559,18 @@ def apply_ui(core, ui):
         layout.addWidget(noclip_cb)
         layout.addWidget(noclip_note)
         self.cb_noclip = noclip_cb
+        whistle_cb = ui.QCheckBox("Whistle Tracker / 口哨定位")
+        whistle_cb.setChecked(bool(getattr(self.config, "whistle_tracker_enabled", True)))
+        whistle_cb.setToolTip("记录最近 8 秒的吹哨位置，并显示距离和经过时间。")
+        whistle_cb.toggled.connect(
+            lambda checked: setattr(self.config, "whistle_tracker_enabled", bool(checked))
+        )
+        whistle_note = ui.QLabel("显示：口哨者位置、与你的距离、几秒前吹哨；屏幕后方显示边缘方向标记。")
+        whistle_note.setWordWrap(True)
+        whistle_note.setStyleSheet("color: #9aa4b8; font-size: 10px;")
+        layout.addWidget(whistle_cb)
+        layout.addWidget(whistle_note)
+        self.cb_whistle_tracker = whistle_cb
         self._ue584_player_controls_injected = True
 
     def overlay_init(self, *args, **kwargs):
@@ -540,6 +583,8 @@ def apply_ui(core, ui):
         self._survivor_guard_key_down = False
         self._noclip_enabled = bool(self.config.noclip_enabled)
         self._noclip_key_down = False
+        self._whistle_audio_state = {}
+        self._whistle_events = {}
         self._guard_held_keys = set()
         self._guard_next_jump = 0.0
         self._guard_space_release_at = 0.0
@@ -571,6 +616,56 @@ def apply_ui(core, ui):
             ):
                 continue
             players.append(pdata)
+        if bool(getattr(self.config, "whistle_tracker_enabled", True)):
+            now = time.monotonic()
+            for pdata in players:
+                pawn = int(pdata.get("actor") or 0)
+                ps = int(pdata.get("player_state") or pawn)
+                active = False
+                try:
+                    audio = _u64(self.esp.pm, pawn + CHARACTER_WHISTLE_AUDIO_OFFSET)
+                    active = bool(
+                        audio
+                        and _u8(self.esp.pm, audio + WHISTLE_AUDIO_ACTIVE_OFFSET)
+                        & WHISTLE_AUDIO_ACTIVE_MASK
+                    )
+                except Exception:
+                    active = False
+                previous = bool(self._whistle_audio_state.get(ps, False))
+                if active and not previous and pdata.get("pos"):
+                    self._whistle_events[ps] = {
+                        "time": now,
+                        "pos": tuple(pdata["pos"]),
+                        "idx": int(pdata.get("idx", 0)),
+                    }
+                self._whistle_audio_state[ps] = active
+            origin = cam_loc
+            for key, event in list(self._whistle_events.items()):
+                age = now - float(event["time"])
+                if age > WHISTLE_EVENT_TTL_S:
+                    self._whistle_events.pop(key, None)
+                    continue
+                pos = event["pos"]
+                meters = _distance(pos, origin) / 100.0 if origin else 0.0
+                players.append(
+                    {
+                        "is_local": False,
+                        "name": f"口哨 {meters:.1f}m · {age:.1f}秒前",
+                        "pos": WhistlePosition(pos),
+                        "actor": 0,
+                        "player_state": -int(key or 1),
+                        "idx": int(event["idx"]),
+                        "role": "Whistle",
+                        "is_hunter": False,
+                        "is_survivor": False,
+                        "is_enemy": True,
+                        "invincible": False,
+                        "visible": True,
+                        "bones": {},
+                        "health": None,
+                        "shield": None,
+                    }
+                )
         snap["players"] = players
         return snap
 
@@ -713,4 +808,5 @@ def apply_ui(core, ui):
     ui.Overlay._build_snapshot = build_snapshot
     ui.Overlay._adapt_rate = adapt_rate
     ui.Overlay._poll_keys = poll_keys
+    ui.w2s = whistle_w2s
     ui.Overlay._ue584_compat_v2_applied = True
