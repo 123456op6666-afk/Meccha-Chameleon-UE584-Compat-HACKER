@@ -10,6 +10,7 @@ GUOBJECTS_RVA = 0xB0058C0
 FUOBJECT_ITEM_SIZE = 24
 FUOBJECT_ITEM_OBJECT_OFFSET = 8
 PAWN_PLAYER_STATE_OFFSET = 0x2C8
+SPECTATE_MAIN_BODY_OFFSET = 0x3A0
 ACTOR_FLAGS_OFFSET = 0x5A
 CAN_BE_DAMAGED_MASK = 0x04
 CHARACTER_DEAD_OFFSET = 0x5AA
@@ -183,6 +184,21 @@ def apply(core, ui=None):
             return False
         return True
 
+    def resolve_combat_pawn(self, pawn):
+        """Resolve spectator/transition pawns back to their replicated live body."""
+        if not pawn:
+            return 0
+        class_name = pawn_class_name(self, pawn).lower()
+        if any(token in class_name for token in _SPECTATOR_TOKENS):
+            try:
+                body = _u64(self.pm, pawn + SPECTATE_MAIN_BODY_OFFSET)
+                body_class = pawn_class_name(self, body).lower()
+                if body and "firstpersoncharacter" in body_class:
+                    return body
+            except Exception:
+                return 0
+        return pawn
+
     def iter_players(self, include_local=True, team_filter=False, enemy_only=False):
         for pdata in original_iter_players(
             self,
@@ -190,10 +206,15 @@ def apply(core, ui=None):
             team_filter=team_filter,
             enemy_only=enemy_only,
         ):
-            pawn = int(pdata.get("actor") or 0)
+            pawn = resolve_combat_pawn(self, int(pdata.get("actor") or 0))
             player_state = int(pdata.get("player_state") or 0)
             if not is_live_combat_pawn(self, pawn, player_state):
                 continue
+            pdata["actor"] = pawn
+            try:
+                pdata["pos"] = self.get_actor_root_pos(pawn)
+            except Exception:
+                pass
             # Pawn class names are not authoritative in this game: during
             # disguise, infection and mid-round conversion the live pawn may
             # be the neutral base class or retain an earlier class name.  The
@@ -424,6 +445,7 @@ def apply(core, ui=None):
     core.MecchaESP._verify_globals = verify_globals
     core.MecchaESP._compat_pawn_class_name = pawn_class_name
     core.MecchaESP._compat_is_live_combat_pawn = is_live_combat_pawn
+    core.MecchaESP._compat_resolve_combat_pawn = resolve_combat_pawn
     core.MecchaESP._compat_local_survivor = local_survivor
     core.MecchaESP._compat_local_pawn = local_controlled_pawn
     core.MecchaESP.survivor_guard_tick = survivor_guard_tick
@@ -455,33 +477,6 @@ def apply_ui(core, ui):
     original_build_snapshot = ui.Overlay._build_snapshot
     original_adapt_rate = ui.Overlay._adapt_rate
     original_poll_keys = ui.Overlay._poll_keys
-    original_w2s = ui.w2s
-
-    def w2s_all_players(world_pos, camera, screen_w, screen_h):
-        """Project targets behind the camera to a clamped screen-edge marker."""
-        projected = original_w2s(world_pos, camera, screen_w, screen_h)
-        if projected is not None:
-            return projected
-        try:
-            cam_loc = camera["loc"]
-            forward, right, up = ui.rotation_to_axes(camera["rot"])
-            delta = tuple(float(world_pos[i]) - float(cam_loc[i]) for i in range(3))
-            view_x = sum(delta[i] * forward[i] for i in range(3))
-            view_y = sum(delta[i] * right[i] for i in range(3))
-            view_z = sum(delta[i] * up[i] for i in range(3))
-            # Mirror rear-hemisphere directions so the existing clamp_screen
-            # path places them on the correct edge instead of dropping them.
-            depth = max(abs(view_x), 1.0)
-            tan_hfov = math.tan(math.radians(float(camera["fov"])) / 2.0)
-            aspect = float(screen_w) / max(float(screen_h), 1.0)
-            ndc_x = (-view_y) / (depth * tan_hfov)
-            ndc_y = (-view_z) / (depth * tan_hfov / aspect)
-            return (
-                (1.0 + ndc_x) * float(screen_w) / 2.0,
-                (1.0 - ndc_y) * float(screen_h) / 2.0,
-            )
-        except Exception:
-            return None
 
     def menu_init(self, *args, **kwargs):
         if len(args) >= 1:
@@ -718,5 +713,4 @@ def apply_ui(core, ui):
     ui.Overlay._build_snapshot = build_snapshot
     ui.Overlay._adapt_rate = adapt_rate
     ui.Overlay._poll_keys = poll_keys
-    ui.w2s = w2s_all_players
     ui.Overlay._ue584_compat_v2_applied = True
