@@ -15,6 +15,7 @@ CAN_BE_DAMAGED_MASK = 0x04
 CHARACTER_DEAD_OFFSET = 0x5AA
 CHARACTER_HEALTH_OFFSET = 0x638
 CHARACTER_MAX_HEALTH_OFFSET = 0x640
+CHARACTER_IS_HUNTER_OFFSET = 0xC3A
 # PlayerArray already contains a small, authoritative player set.  Do not
 # distance-cull it: spectator/mid-join cameras can spawn 200m+ from the match.
 # A positive MECCHA_PLAYER_ESP_MAX_DISTANCE_CM can still opt into a limit.
@@ -185,11 +186,23 @@ def apply(core, ui=None):
             player_state = int(pdata.get("player_state") or 0)
             if not is_live_combat_pawn(self, pawn, player_state):
                 continue
-            class_name = pawn_class_name(self, pawn).lower()
-            if "survivor" in class_name:
-                pdata.update(role="Survivor", is_hunter=False, is_survivor=True)
-            elif "hunter" in class_name:
-                pdata.update(role="Hunter", is_hunter=True, is_survivor=False)
+            # Pawn class names are not authoritative in this game: during
+            # disguise, infection and mid-round conversion the live pawn may
+            # be the neutral base class or retain an earlier class name.  The
+            # replicated Blueprint IsHunter flag is the actual current role.
+            try:
+                is_hunter = bool(_u8(self.pm, pawn + CHARACTER_IS_HUNTER_OFFSET))
+                pdata.update(
+                    role="Hunter" if is_hunter else "Survivor",
+                    is_hunter=is_hunter,
+                    is_survivor=not is_hunter,
+                )
+            except Exception:
+                class_name = pawn_class_name(self, pawn).lower()
+                if "survivor" in class_name:
+                    pdata.update(role="Survivor", is_hunter=False, is_survivor=True)
+                elif "hunter" in class_name:
+                    pdata.update(role="Hunter", is_hunter=True, is_survivor=False)
             yield pdata
 
     def local_survivor(self):
