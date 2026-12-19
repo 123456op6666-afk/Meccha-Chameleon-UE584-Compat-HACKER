@@ -24,11 +24,19 @@ SURVIVOR_GUARD_VK = 0x77  # F8
 NOCLIP_VK = 0x76  # F7
 ACTOR_ENABLE_COLLISION_OFFSET = 0x5D
 ACTOR_ENABLE_COLLISION_MASK = 0x01
-CHARACTER_MOVEMENT_OFFSET = 0x330
-MOVEMENT_VELOCITY_OFFSET = 0xD8
-MOVEMENT_GRAVITY_SCALE_OFFSET = 0x1A8
-MOVEMENT_MODE_OFFSET = 0x241
-MOVE_FLYING = 5
+MOVER_COMPONENT_OFFSET = 0x358
+MOVER_GRAVITY_OVERRIDE_OFFSET = 0x630
+MOVER_EXTERNAL_FLAGS_OFFSET = 0x681
+MOVER_ACCEPT_EXTERNAL_MOVEMENT_MASK = 0x02
+MOVER_HAS_GRAVITY_OVERRIDE_OFFSET = 0x6A0
+PAWN_CONTROL_INPUT_VECTOR_OFFSET = 0x2F0
+PAWN_BLOCK_MOVEMENT_MODE_CHANGE_OFFSET = 0x898
+PAWN_CURRENT_MOVEMENT_VELOCITY_OFFSET = 0x9E0
+ACTOR_REPLICATE_MOVEMENT_FLAGS_OFFSET = 0x58
+ACTOR_REPLICATE_MOVEMENT_MASK = 0x08
+SCENE_COMPONENT_WORLD_TRANSLATION_OFFSET = 0x210
+NOCLIP_SPEED_CM_S = 700.0
+NOCLIP_CHARGE_SPEED_CM_S = 1600.0
 SURVIVOR_GUARD_TRIGGER_CM = 1000.0
 SURVIVOR_GUARD_JUMP_INTERVAL_S = 0.55
 SURVIVOR_GUARD_JUMP_HOLD_S = 0.08
@@ -266,6 +274,21 @@ def apply(core, ui=None):
                 pass
         restore.clear()
 
+    def restore_noclip_state(self, pawn, state):
+        try:
+            if not pawn_class_name(self, pawn):
+                return
+            _write_u8(self.pm, pawn + ACTOR_ENABLE_COLLISION_OFFSET, int(state["collision"]))
+            _write_u8(self.pm, pawn + ACTOR_REPLICATE_MOVEMENT_FLAGS_OFFSET, int(state["actor_net_flags"]))
+            _write_u8(self.pm, pawn + PAWN_BLOCK_MOVEMENT_MODE_CHANGE_OFFSET, int(state["block_mode_change"]))
+            mover = int(state.get("mover") or 0)
+            if mover:
+                self.pm.write_bytes(mover + MOVER_GRAVITY_OVERRIDE_OFFSET, state["gravity_override"], 24)
+                _write_u8(self.pm, mover + MOVER_EXTERNAL_FLAGS_OFFSET, int(state["external_flags"]))
+                _write_u8(self.pm, mover + MOVER_HAS_GRAVITY_OVERRIDE_OFFSET, int(state["has_gravity_override"]))
+        except Exception:
+            pass
+
     def noclip_tick(self):
         pawn = local_controlled_pawn(self)
         if not pawn:
@@ -277,50 +300,116 @@ def apply(core, ui=None):
                 self._compat_noclip_restore = restore
             for old_pawn in tuple(restore):
                 if old_pawn != pawn:
-                    state = restore.pop(old_pawn)
-                    try:
-                        _write_u8(
-                            self.pm,
-                            old_pawn + ACTOR_ENABLE_COLLISION_OFFSET,
-                            int(state["collision"]) | ACTOR_ENABLE_COLLISION_MASK,
-                        )
-                        old_movement = int(state.get("movement") or 0)
-                        if old_movement:
-                            _write_u8(self.pm, old_movement + MOVEMENT_MODE_OFFSET, int(state.get("mode", 1)))
-                            _write_f32(self.pm, old_movement + MOVEMENT_GRAVITY_SCALE_OFFSET, float(state.get("gravity", 1.0)))
-                    except Exception:
-                        pass
-            address = pawn + ACTOR_ENABLE_COLLISION_OFFSET
-            flags = _u8(self.pm, address)
+                    restore_noclip_state(self, old_pawn, restore.pop(old_pawn))
+
             root = _u64(self.pm, pawn + self.offsets["AActor::RootComponent"])
-            movement = _u64(self.pm, pawn + CHARACTER_MOVEMENT_OFFSET)
-            location_offset = self.offsets["USceneComponent::RelativeLocation"]
-            z_address = root + location_offset + 16 if root else 0
-            current_z = _f64(self.pm, z_address) if z_address else 0.0
+            if not root:
+                return False
+            location_address = root + self.offsets["USceneComponent::RelativeLocation"]
+            current = [_f64(self.pm, location_address + i * 8) for i in range(3)]
+            if not all(math.isfinite(v) for v in current):
+                return False
+            mover = _u64(self.pm, pawn + MOVER_COMPONENT_OFFSET)
             state = restore.get(pawn)
             if state is None:
-                if not math.isfinite(current_z):
-                    return False
-                gravity = _f32(self.pm, movement + MOVEMENT_GRAVITY_SCALE_OFFSET) if movement else 1.0
-                mode = _u8(self.pm, movement + MOVEMENT_MODE_OFFSET) if movement else 0
                 state = {
-                    "collision": flags | ACTOR_ENABLE_COLLISION_MASK,
-                    "z": current_z,
-                    "movement": movement,
-                    "gravity": gravity if math.isfinite(gravity) else 1.0,
-                    "mode": mode,
+                    "collision": _u8(self.pm, pawn + ACTOR_ENABLE_COLLISION_OFFSET),
+                    "actor_net_flags": _u8(self.pm, pawn + ACTOR_REPLICATE_MOVEMENT_FLAGS_OFFSET),
+                    "block_mode_change": _u8(self.pm, pawn + PAWN_BLOCK_MOVEMENT_MODE_CHANGE_OFFSET),
+                    "mover": mover,
+                    "gravity_override": self.pm.read_bytes(mover + MOVER_GRAVITY_OVERRIDE_OFFSET, 24) if mover else bytes(24),
+                    "external_flags": _u8(self.pm, mover + MOVER_EXTERNAL_FLAGS_OFFSET) if mover else 0,
+                    "has_gravity_override": _u8(self.pm, mover + MOVER_HAS_GRAVITY_OVERRIDE_OFFSET) if mover else 0,
+                    "desired": current,
+                    "last_tick": time.monotonic(),
                 }
                 restore[pawn] = state
-            # Stop gravity before removing collision.  Otherwise CharacterMovement
-            # starts falling through the floor between two overlay ticks.
-            movement = int(state.get("movement") or movement or 0)
-            if movement:
-                _write_f32(self.pm, movement + MOVEMENT_GRAVITY_SCALE_OFFSET, 0.0)
-                _write_u8(self.pm, movement + MOVEMENT_MODE_OFFSET, MOVE_FLYING)
-                _write_f64(self.pm, movement + MOVEMENT_VELOCITY_OFFSET + 16, 0.0)
-            _write_u8(self.pm, address, flags & ~ACTOR_ENABLE_COLLISION_MASK)
-            if z_address and math.isfinite(float(state["z"])):
-                _write_f64(self.pm, z_address, float(state["z"]))
+            elif mover and not int(state.get("mover") or 0):
+                state.update(
+                    mover=mover,
+                    gravity_override=self.pm.read_bytes(mover + MOVER_GRAVITY_OVERRIDE_OFFSET, 24),
+                    external_flags=_u8(self.pm, mover + MOVER_EXTERNAL_FLAGS_OFFSET),
+                    has_gravity_override=_u8(self.pm, mover + MOVER_HAS_GRAVITY_OVERRIDE_OFFSET),
+                )
+
+            mover = int(state.get("mover") or mover or 0)
+            if mover:
+                self.pm.write_bytes(mover + MOVER_GRAVITY_OVERRIDE_OFFSET, bytes(24), 24)
+                _write_u8(self.pm, mover + MOVER_HAS_GRAVITY_OVERRIDE_OFFSET, 1)
+                _write_u8(
+                    self.pm,
+                    mover + MOVER_EXTERNAL_FLAGS_OFFSET,
+                    _u8(self.pm, mover + MOVER_EXTERNAL_FLAGS_OFFSET) | MOVER_ACCEPT_EXTERNAL_MOVEMENT_MASK,
+                )
+            _write_u8(self.pm, pawn + PAWN_BLOCK_MOVEMENT_MODE_CHANGE_OFFSET, 1)
+            _write_u8(
+                self.pm,
+                pawn + ACTOR_REPLICATE_MOVEMENT_FLAGS_OFFSET,
+                _u8(self.pm, pawn + ACTOR_REPLICATE_MOVEMENT_FLAGS_OFFSET) & ~ACTOR_REPLICATE_MOVEMENT_MASK,
+            )
+            _write_u8(
+                self.pm,
+                pawn + ACTOR_ENABLE_COLLISION_OFFSET,
+                _u8(self.pm, pawn + ACTOR_ENABLE_COLLISION_OFFSET) & ~ACTOR_ENABLE_COLLISION_MASK,
+            )
+
+            now = time.monotonic()
+            dt = min(max(now - float(state.get("last_tick", now)), 0.0), 0.05)
+            state["last_tick"] = now
+            desired = state["desired"]
+            forward_key = int(bool(ctypes.windll.user32.GetAsyncKeyState(0x57) & 0x8000)) - int(bool(ctypes.windll.user32.GetAsyncKeyState(0x53) & 0x8000))
+            right_key = int(bool(ctypes.windll.user32.GetAsyncKeyState(0x44) & 0x8000)) - int(bool(ctypes.windll.user32.GetAsyncKeyState(0x41) & 0x8000))
+            charge_down = bool(
+                ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000
+                or ctypes.windll.user32.GetAsyncKeyState(0x02) & 0x8000
+            )
+            control_x = control_y = velocity_x = velocity_y = 0.0
+            try:
+                control_x = _f64(self.pm, pawn + PAWN_CONTROL_INPUT_VECTOR_OFFSET)
+                control_y = _f64(self.pm, pawn + PAWN_CONTROL_INPUT_VECTOR_OFFSET + 8)
+                velocity_x = _f64(self.pm, pawn + PAWN_CURRENT_MOVEMENT_VELOCITY_OFFSET)
+                velocity_y = _f64(self.pm, pawn + PAWN_CURRENT_MOVEMENT_VELOCITY_OFFSET + 8)
+            except Exception:
+                pass
+
+            camera = self.get_camera() or {}
+            rotation = camera.get("rot") or (0.0, 0.0, 0.0)
+            yaw = math.radians(float(rotation[1]))
+            direction_x = direction_y = 0.0
+            if forward_key or right_key:
+                length = math.sqrt(float(forward_key * forward_key + right_key * right_key))
+                forward = forward_key / length
+                right = right_key / length
+                direction_x = math.cos(yaw) * forward - math.sin(yaw) * right
+                direction_y = math.sin(yaw) * forward + math.cos(yaw) * right
+            elif math.isfinite(control_x) and math.isfinite(control_y) and math.hypot(control_x, control_y) > 0.05:
+                length = math.hypot(control_x, control_y)
+                direction_x, direction_y = control_x / length, control_y / length
+            elif charge_down:
+                # Hunter charged dash can suppress ordinary WASD/control input.
+                # Keep advancing along the aiming direction while either attack
+                # button is held so walls and map bounds cannot stop the dash.
+                direction_x, direction_y = math.cos(yaw), math.sin(yaw)
+            elif math.isfinite(velocity_x) and math.isfinite(velocity_y) and math.hypot(velocity_x, velocity_y) > 100.0:
+                length = math.hypot(velocity_x, velocity_y)
+                direction_x, direction_y = velocity_x / length, velocity_y / length
+
+            speed = NOCLIP_CHARGE_SPEED_CM_S if charge_down else NOCLIP_SPEED_CM_S
+            out_velocity_x = direction_x * speed
+            out_velocity_y = direction_y * speed
+            if direction_x or direction_y:
+                desired[0] += out_velocity_x * dt
+                desired[1] += out_velocity_y * dt
+            self.pm.write_bytes(
+                pawn + PAWN_CURRENT_MOVEMENT_VELOCITY_OFFSET,
+                struct.pack("<ddd", out_velocity_x, out_velocity_y, 0.0),
+                24,
+            )
+            packed_location = struct.pack("<ddd", *desired)
+            self.pm.write_bytes(location_address, packed_location, 24)
+            # ComponentToWorld is what the renderer/collision query consumes;
+            # mirroring translation here hides the one-frame server correction.
+            self.pm.write_bytes(root + SCENE_COMPONENT_WORLD_TRANSLATION_OFFSET, packed_location, 24)
             return True
         except Exception:
             return False
@@ -328,32 +417,7 @@ def apply(core, ui=None):
     def noclip_restore(self):
         restore = getattr(self, "_compat_noclip_restore", {})
         for pawn, state in list(restore.items()):
-            try:
-                if pawn_class_name(self, pawn):
-                    # Restore collision first so gravity cannot pull the pawn
-                    # through the terrain during the transition back to walking.
-                    _write_u8(
-                        self.pm,
-                        pawn + ACTOR_ENABLE_COLLISION_OFFSET,
-                        int(state["collision"]) | ACTOR_ENABLE_COLLISION_MASK,
-                    )
-                    movement = int(state.get("movement") or 0)
-                    if movement:
-                        _write_u8(self.pm, movement + MOVEMENT_MODE_OFFSET, int(state.get("mode", 1)))
-                        _write_f32(self.pm, movement + MOVEMENT_GRAVITY_SCALE_OFFSET, float(state.get("gravity", 1.0)))
-            except Exception:
-                pass
-        try:
-            pawn = local_controlled_pawn(self)
-            if pawn:
-                address = pawn + ACTOR_ENABLE_COLLISION_OFFSET
-                _write_u8(
-                    self.pm,
-                    address,
-                    _u8(self.pm, address) | ACTOR_ENABLE_COLLISION_MASK,
-                )
-        except Exception:
-            pass
+            restore_noclip_state(self, pawn, state)
         restore.clear()
 
     core.MecchaESP._scan_guobject_array = scan_guobject_array
@@ -391,6 +455,33 @@ def apply_ui(core, ui):
     original_build_snapshot = ui.Overlay._build_snapshot
     original_adapt_rate = ui.Overlay._adapt_rate
     original_poll_keys = ui.Overlay._poll_keys
+    original_w2s = ui.w2s
+
+    def w2s_all_players(world_pos, camera, screen_w, screen_h):
+        """Project targets behind the camera to a clamped screen-edge marker."""
+        projected = original_w2s(world_pos, camera, screen_w, screen_h)
+        if projected is not None:
+            return projected
+        try:
+            cam_loc = camera["loc"]
+            forward, right, up = ui.rotation_to_axes(camera["rot"])
+            delta = tuple(float(world_pos[i]) - float(cam_loc[i]) for i in range(3))
+            view_x = sum(delta[i] * forward[i] for i in range(3))
+            view_y = sum(delta[i] * right[i] for i in range(3))
+            view_z = sum(delta[i] * up[i] for i in range(3))
+            # Mirror rear-hemisphere directions so the existing clamp_screen
+            # path places them on the correct edge instead of dropping them.
+            depth = max(abs(view_x), 1.0)
+            tan_hfov = math.tan(math.radians(float(camera["fov"])) / 2.0)
+            aspect = float(screen_w) / max(float(screen_h), 1.0)
+            ndc_x = (-view_y) / (depth * tan_hfov)
+            ndc_y = (-view_z) / (depth * tan_hfov / aspect)
+            return (
+                (1.0 + ndc_x) * float(screen_w) / 2.0,
+                (1.0 - ndc_y) * float(screen_h) / 2.0,
+            )
+        except Exception:
+            return None
 
     def menu_init(self, *args, **kwargs):
         if len(args) >= 1:
@@ -627,4 +718,5 @@ def apply_ui(core, ui):
     ui.Overlay._build_snapshot = build_snapshot
     ui.Overlay._adapt_rate = adapt_rate
     ui.Overlay._poll_keys = poll_keys
+    ui.w2s = w2s_all_players
     ui.Overlay._ue584_compat_v2_applied = True
